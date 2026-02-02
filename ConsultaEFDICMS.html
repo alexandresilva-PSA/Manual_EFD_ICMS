@@ -1,0 +1,1199 @@
+<html lang="pt-BR"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Manual do Usuário - Consulta de EFD ICMS</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+    <link href="https://fonts.googleapis.com/css2?family=Work+Sans:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/icon?family=Material+Icons+Round" rel="stylesheet">
+    
+    <style>
+        /* --- CSS ORIGINAL (Visual e Layout) --- */
+        :root {
+            --teal-500: #14B8A6; --teal-600: #0D9488; --teal-700: #0F766E;
+            --lime-400: #A3E635; --lime-500: #84CC16;
+            --gray-50: #F9FAFB; --gray-100: #F3F4F6; --gray-200: #E5E7EB;
+            --gray-400: #9CA3AF; --gray-500: #6B7280; --gray-600: #4B5563;
+            --gray-700: #374151; --gray-800: #1F2937; --gray-900: #111827;
+            --amber-100: #FEF3C7; --amber-500: #F59E0B;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Work Sans', sans-serif; font-size: 16px; line-height: 1.7; color: var(--gray-700); background-color: var(--gray-100); display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+        
+        /* HEADER */
+        .header { background-color: var(--gray-900); padding: 0 1.5rem; height: 72px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; z-index: 100; box-shadow: 0 2px 10px rgba(0,0,0,0.2); }
+        .header-left { display: flex; align-items: center; gap: 1rem; }
+        .logo { height: 48px; width: auto; }
+        .header-divider { width: 1px; height: 28px; background-color: var(--gray-600); margin: 0 0.5rem; }
+        .header-title { color: var(--gray-200); font-size: 1rem; font-weight: 400; }
+        .header-right { display: flex; align-items: center; gap: 1rem; }
+        .badge-versao { background-color: rgba(20, 184, 166, 0.15); color: var(--teal-500); border: 1px solid rgba(20, 184, 166, 0.3); padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.75rem; font-weight: 600; }
+        
+        /* LAYOUT & SIDEBAR */
+        .layout { display: flex; flex: 1; overflow: hidden; }
+        .sidebar { width: 280px; background-color: #fff; border-right: 1px solid var(--gray-200); display: flex; flex-direction: column; overflow-y: auto; flex-shrink: 0; transition: margin-left 0.3s ease; z-index: 90; }
+        .sidebar.collapsed { margin-left: -280px; }
+        .sidebar-header { padding: 1.5rem; border-bottom: 1px solid var(--gray-100); }
+        .sidebar-header h2 { font-size: 0.6875rem; font-weight: 700; color: var(--gray-400); text-transform: uppercase; letter-spacing: 0.1em; }
+        .sidebar-nav { padding: 1rem; flex: 1; }
+        
+        .nav-group { border: 1px solid var(--gray-200); border-radius: 8px; margin-bottom: 1rem; overflow: hidden; }
+        .nav-group-header { background-color: var(--gray-50); padding: 0.75rem 1rem; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 0.875rem; color: var(--gray-800); transition: background 0.2s; }
+        .nav-group-header:hover { background-color: var(--gray-100); }
+        .nav-group.collapsed .nav-group-content { display: none; }
+        .nav-group.collapsed .nav-group-header .material-icons-round { transform: rotate(-90deg); }
+        .nav-group-content { display: block; border-top: 1px solid var(--gray-200); }
+        .sidebar-nav a { display: flex; align-items: flex-start; gap: 0.75rem; padding: 0.75rem 1rem; text-decoration: none; font-size: 0.8125rem; font-weight: 500; color: var(--gray-600); border-left: 3px solid transparent; white-space: normal; line-height: 1.4; transition: all 0.2s; }
+        .sidebar-nav a:hover { background-color: var(--gray-50); color: var(--teal-600); }
+        .sidebar-nav a.active { background-color: rgba(20, 184, 166, 0.1); border-left-color: var(--teal-500); color: var(--teal-700); }
+
+        /* MAIN CONTENT */
+        .main-content { flex: 1; overflow-y: auto; padding: 2rem 3rem; background-color: var(--gray-50); scroll-behavior: smooth; }
+        .content-wrapper { max-width: 900px; margin: 0 auto; padding-bottom: 100px; }
+
+        /* COMPONENTES */
+        .secao { background-color: #fff; border-radius: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); margin-bottom: 2rem; overflow: hidden; position: relative; scroll-margin-top: 90px; }
+        .secao-header { display: flex; align-items: center; gap: 1rem; padding: 1.5rem 2rem; border-bottom: 1px solid var(--gray-100); }
+        .secao-numero { width: 40px; height: 40px; border-radius: 50%; background-color: rgba(20, 184, 166, 0.1); color: var(--teal-600); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 1.125rem; flex-shrink: 0; }
+        .secao-header h2 { font-size: 1.5rem; font-weight: 700; color: var(--gray-800); flex: 1; outline: none; }
+        .secao-conteudo { padding: 2rem; outline: none; }
+        .secao-conteudo h3 { font-size: 1.125rem; font-weight: 600; color: var(--gray-800); margin: 2rem 0 0.75rem 0; }
+        .secao-conteudo h3:first-child { margin-top: 0; }
+        .secao-conteudo p { margin-bottom: 1rem; color: var(--gray-600); }
+        
+        .img-container { margin: 1.5rem 0; text-align: center; }
+        .img-wrapper { position: relative; width: 100%; border: 1px solid var(--gray-200); border-radius: 12px; overflow: hidden; background-color: #f3f4f6; display: flex; align-items: center; justify-content: center; min-height: 200px; }
+        .img-screenshot { display: block; width: 100%; height: auto; }
+        .img-caption { font-size: 0.875rem; color: var(--gray-500); margin-top: 0.5rem; font-style: italic; }
+        
+        .dica, .aviso { display: flex; gap: 1rem; padding: 1rem 1.25rem; border-radius: 8px; margin: 1.5rem 0; }
+        .dica { background-color: rgba(20, 184, 166, 0.08); border-left: 4px solid var(--teal-500); }
+        .dica .material-icons-round { color: var(--teal-500); }
+        .aviso { background-color: var(--amber-100); border-left: 4px solid var(--amber-500); }
+        .aviso .material-icons-round { color: var(--amber-500); }
+
+        .tabela-info { width: 100%; border-collapse: collapse; margin: 1.5rem 0; font-size: 0.9375rem; }
+        .tabela-info th, .tabela-info td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid var(--gray-200); }
+        .tabela-info th { background-color: var(--gray-50); font-weight: 600; color: var(--gray-700); }
+        
+        .btn-toggle-sidebar { background: none; border: none; color: var(--gray-400); padding: 0.5rem; cursor: pointer; }
+
+        .passo-label { display: inline-block; background-color: var(--teal-500); color: white; padding: 0.25rem 0.75rem; border-radius: 4px; font-weight: 600; font-size: 0.875rem; margin-bottom: 0.5rem; }
+
+        /* --- NOVO CSS: BARRA DE FERRAMENTAS DO EDITOR --- */
+        #admin-toolbar {
+            position: fixed; bottom: 20px; right: 20px; 
+            background: var(--gray-900); padding: 10px; border-radius: 50px;
+            display: flex; gap: 10px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); z-index: 1000;
+        }
+        .admin-btn {
+            background: rgba(255,255,255,0.1); border: none; width: 44px; height: 44px;
+            border-radius: 50%; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center;
+            transition: all 0.2s; position: relative;
+        }
+        .admin-btn:hover { background: var(--teal-500); transform: translateY(-2px); }
+        .admin-btn.active { background: var(--teal-500); box-shadow: 0 0 10px var(--teal-500); }
+        
+        /* Tooltip simples */
+        .admin-btn::after {
+            content: attr(data-tooltip); position: absolute; bottom: 55px; left: 50%; transform: translateX(-50%);
+            background: #000; color: #fff; padding: 5px 10px; border-radius: 4px; font-size: 12px;
+            white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 0.2s;
+        }
+        .admin-btn:hover::after { opacity: 1; }
+
+        /* Estilo visual quando em modo edição */
+        body.editing-mode [contenteditable="true"] {
+            outline: 2px dashed rgba(20, 184, 166, 0.3);
+            cursor: text;
+        }
+        body.editing-mode [contenteditable="true"]:focus {
+            outline: 2px solid var(--teal-500); background-color: rgba(255,255,255,0.8);
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+
+    <div id="admin-toolbar">
+        <button class="admin-btn" onclick="toggleEditMode()" data-tooltip="Ativar/Desativar Edição">
+            <span class="material-icons-round" id="icon-edit">edit</span>
+        </button>
+        <button class="admin-btn" onclick="downloadHtml()" data-tooltip="Baixar HTML Editado">
+            <span class="material-icons-round">save_alt</span>
+        </button>
+        <button class="admin-btn" onclick="printManual()" data-tooltip="Imprimir / PDF">
+            <span class="material-icons-round">print</span>
+        </button>
+    </div>
+
+    <header class="header">
+        <div class="header-left">
+            <svg class="logo" viewBox="0 0 180 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path d="M8 38L20 26L32 38" stroke="#84CC16" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"></path>
+                <path d="M8 28L20 16L32 28" stroke="#14B8A6" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"></path>
+                <text x="44" y="34" fill="#E5E7EB" font-family="Work Sans" font-weight="700" font-size="22" class="editable-text">PSA</text>
+                <text x="95" y="34" fill="#9CA3AF" font-family="Work Sans" font-weight="400" font-size="22" class="editable-text">Consultores</text>
+            </svg>
+            <div class="header-divider"></div>
+            <span class="header-title editable-text">Sistema de Auditoria Digital - EFD ICMS</span>
+        </div>
+        <div class="header-right">
+            <span class="badge-versao editable-text">Versão 1.0</span>
+            <button class="btn-toggle-sidebar" onclick="toggleSidebar()">
+                <span class="material-icons-round">menu</span>
+            </button>
+        </div>
+    </header>
+
+    <div class="layout">
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <h2 class="editable-text">Sumário</h2>
+            </div>
+            <nav class="sidebar-nav">
+                <div class="nav-group">
+                    <div class="nav-group-header" onclick="toggleNavGroup(this)">
+                        <span class="editable-text">1. Acesso e Autenticação</span>
+                        <span class="material-icons-round">expand_more</span>
+                    </div>
+                    <div class="nav-group-content">
+                        <a href="#secao-1-1" class="editable-text">1.1 Seleção de Área e Login</a>
+                        <a href="#secao-1-2" class="editable-text">1.2 Seleção de Ambiente</a>
+                    </div>
+                </div>
+                <div class="nav-group">
+                    <div class="nav-group-header" onclick="toggleNavGroup(this)">
+                        <span class="editable-text">2. Navegação e Filtros</span>
+                        <span class="material-icons-round">expand_more</span>
+                    </div>
+                    <div class="nav-group-content">
+                        <a href="#secao-2-1" class="editable-text">2.1 Acesso à Ferramenta</a>
+                        <a href="#secao-2-2" class="editable-text">2.2 Definição de Parâmetros</a>
+                    </div>
+                </div>
+                <div class="nav-group">
+                    <div class="nav-group-header" onclick="toggleNavGroup(this)">
+                        <span class="editable-text">3. Gestão de Arquivos SPED</span>
+                        <span class="material-icons-round">expand_more</span>
+                    </div>
+                    <div class="nav-group-content">
+                        <a href="#secao-3-1" class="editable-text">3.1 Listagem e Download Individual</a>
+                        <a href="#secao-3-2" class="editable-text">3.2 Download em Lote (Bulk)</a>
+                    </div>
+                </div>
+                <div class="nav-group">
+                    <div class="nav-group-header" onclick="toggleNavGroup(this)">
+                        <span class="editable-text">4. Exportação de Relatórios</span>
+                        <span class="material-icons-round">expand_more</span>
+                    </div>
+                    <div class="nav-group-content">
+                        <a href="#secao-4-1" class="editable-text">4.1 Seleção de Registros</a>
+                        <a href="#secao-4-2" class="editable-text">4.2 Criação de Perfil de Exportação</a>
+                        <a href="#secao-4-3" class="editable-text">4.3 Utilização e Troca de Perfis</a>
+                    </div>
+                </div>
+                <div class="nav-group">
+                    <div class="nav-group-header" onclick="toggleNavGroup(this)">
+                        <span class="editable-text">5. Gerenciamento e Finalização</span>
+                        <span class="material-icons-round">expand_more</span>
+                    </div>
+                    <div class="nav-group-content">
+                        <a href="#secao-5-1" class="editable-text">5.1 Criação de Variação de Perfil</a>
+                        <a href="#secao-5-2" class="editable-text">5.2 Conferência e Conclusão</a>
+                    </div>
+                </div>
+            </nav>
+        </aside>
+
+        <main class="main-content">
+            <div class="content-wrapper">
+
+                <!-- SEÇÃO 1.1 - SELEÇÃO DE ÁREA E LOGIN -->
+                <section class="secao" id="secao-1-1">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">1.1</span>
+                        <h2 class="editable-text">Seleção de Área e Login</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Para iniciar, acesse a plataforma e identifique sua área de atuação.</p>
+                        
+                        <h3>Passo 1: Na tela inicial, localize o menu de navegação.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/01_Homepage.png" class="img-screenshot" alt="Homepage PSA Consultores">
+                            </div>
+                            <p class="img-caption">Homepage PSA Consultores</p>
+                        </div>
+
+                        <h3>Passo 2: No canto superior direito, localize o menu de usuário.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/02_Menu_Usuario.png" class="img-screenshot" alt="Menu Usuário">
+                            </div>
+                            <p class="img-caption">Localização do menu de perfil</p>
+                        </div>
+
+                        <h3>Passo 3: No menu suspenso, clique na opção "Equipe" para acessar a área restrita.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/03_Opcao_Equipe.png" class="img-screenshot" alt="Seleção Opção Equipe">
+                            </div>
+                            <p class="img-caption">Acesso à área da equipe</p>
+                        </div>
+
+                        <h3>Passo 4: Na tela de pré-login, abra o menu de seleção de área.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/04_Selecao_Area.png" class="img-screenshot" alt="Seleção de Área Digital">
+                            </div>
+                            <p class="img-caption">Seleção da área de atuação</p>
+                        </div>
+
+                        <h3>Passo 5: A tela de login será exibida com a identificação da área selecionada.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/05_Login_Vazio.png" class="img-screenshot" alt="Tela de Login Vazia">
+                            </div>
+                            <p class="img-caption">Formulário de acesso restrito</p>
+                        </div>
+
+                        <h3>Passo 6: Insira suas credenciais (E-mail e Senha) e clique em "Entrar".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/06_Login_Preenchido.png" class="img-screenshot" alt="Login Preenchido">
+                            </div>
+                            <p class="img-caption">Preenchimento de credenciais</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 1.2 - SELEÇÃO DE AMBIENTE -->
+                <section class="secao" id="secao-1-2">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">1.2</span>
+                        <h2 class="editable-text">Seleção de Ambiente</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Após o login, defina o ambiente de trabalho correto para as operações fiscais.</p>
+                        
+                        <h3>Passo 7: Selecione o card "Digital Dev" (Ambiente de criação e desenvolvimento).</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/07_Select_Ambiente_Dev.png" class="img-screenshot" alt="Seleção de Ambiente Digital Dev">
+                            </div>
+                            <p class="img-caption">Seleção do ambiente de trabalho</p>
+                        </div>
+
+                        <h3>Passo 8: O Dashboard inicial será carregado, exibindo o resumo das ferramentas.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/08_Dashboard_Inicial.png" class="img-screenshot" alt="Dashboard Digital Dev">
+                            </div>
+                            <p class="img-caption">Visão geral do sistema</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 2.1 - ACESSO À FERRAMENTA -->
+                <section class="secao" id="secao-2-1">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">2.1</span>
+                        <h2 class="editable-text">Acesso à Ferramenta</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Localize o módulo específico para tratamento de arquivos SPED ICMS.</p>
+                        
+                        <h3>Passo 9: No menu lateral esquerdo, identifique a opção "EFD ICMS".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/09_Menu_EFD_ICMS.png" class="img-screenshot" alt="Menu Lateral com EFD ICMS">
+                            </div>
+                            <p class="img-caption">Acesso via menu lateral</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 2.2 - DEFINIÇÃO DE PARÂMETROS -->
+                <section class="secao" id="secao-2-2">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">2.2</span>
+                        <h2 class="editable-text">Definição de Parâmetros</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Configure os filtros para localizar os arquivos desejados.</p>
+                        
+                        <h3>Passo 10: Abra o seletor "Cliente" para visualizar a lista de empresas.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/10_Dropdown_Cliente.png" class="img-screenshot" alt="Dropdown de Seleção de Cliente">
+                            </div>
+                            <p class="img-caption">Abertura da lista de clientes</p>
+                        </div>
+
+                        <h3>Passo 11: Selecione a empresa desejada (Ex: Barralcool).</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/11_Cliente_Selecionado.png" class="img-screenshot" alt="Cliente Selecionado">
+                            </div>
+                            <p class="img-caption">Seleção da empresa cliente</p>
+                        </div>
+
+                        <h3>Passo 12: Abra o seletor "Contribuinte" para visualizar as filiais disponíveis.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/12_Dropdown_Contribuinte.png" class="img-screenshot" alt="Dropdown de Seleção de Contribuinte">
+                            </div>
+                            <p class="img-caption">Abertura da lista de contribuintes</p>
+                        </div>
+
+                        <h3>Passo 13: Selecione o CNPJ/Filial correspondente.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/13_Contribuinte_Selecionado.png" class="img-screenshot" alt="Contribuinte Selecionado">
+                            </div>
+                            <p class="img-caption">Seleção do contribuinte específico</p>
+                        </div>
+
+                        <h3>Passo 14: Defina o período inicial utilizando o seletor de calendário.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/14_Calendario_Inicio.png" class="img-screenshot" alt="Seleção de Data Início">
+                            </div>
+                            <p class="img-caption">Abertura do calendário</p>
+                        </div>
+
+                        <h3>Passo 15: Selecione o mês e ano de início da auditoria.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/15_Data_Inicio_Ok.png" class="img-screenshot" alt="Data Início Selecionada">
+                            </div>
+                            <p class="img-caption">Definição do início do período</p>
+                        </div>
+
+                        <h3>Passo 16: Repita o processo para definir a data final.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/16_Data_Fim_Ok.png" class="img-screenshot" alt="Data Fim Selecionada">
+                            </div>
+                            <p class="img-caption">Definição do fim do período</p>
+                        </div>
+
+                        <h3>Passo 17: Verifique se todos os filtros estão preenchidos corretamente.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/17_Filtros_Prontos.png" class="img-screenshot" alt="Filtros Preenchidos">
+                            </div>
+                            <p class="img-caption">Configuração pronta para busca</p>
+                        </div>
+
+                        <h3>Passo 18: Caso necessário, utilize a opção de limpar filtros para reiniciar.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/18_Limpar_Filtros_Reset.png" class="img-screenshot" alt="Botão Limpar Filtros">
+                            </div>
+                            <p class="img-caption">Opção de resetar busca</p>
+                        </div>
+
+                        <h3>Passo 19: Clique no botão verde "Buscar Arquivos".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/19_Botao_Buscar.png" class="img-screenshot" alt="Botão Buscar Arquivos">
+                            </div>
+                            <p class="img-caption">Execução da consulta</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 3.1 - LISTAGEM E DOWNLOAD INDIVIDUAL -->
+                <section class="secao" id="secao-3-1">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">3.1</span>
+                        <h2 class="editable-text">Listagem e Download Individual</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Visualize os resultados e baixe os arquivos originais.</p>
+                        
+                        <h3>Passo 20: A lista de arquivos será carregada com detalhes de Período, Tipo e Valores.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/20_Lista_Resultados.png" class="img-screenshot" alt="Lista de Arquivos Encontrados">
+                            </div>
+                            <p class="img-caption">Grid de resultados da busca</p>
+                        </div>
+
+                        <h3>Passo 21: Para selecionar um arquivo individualmente, utilize a caixa de seleção lateral.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/21_Checkbox_Unico.png" class="img-screenshot" alt="Seleção de Arquivo Individual">
+                            </div>
+                            <p class="img-caption">Seleção de item na lista</p>
+                        </div>
+
+                        <h3>Passo 22: Observe as opções de seleção disponíveis ao passar o mouse no cabeçalho.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/22_Hover_Cabecalho.png" class="img-screenshot" alt="Opções de Seleção Cabeçalho">
+                            </div>
+                            <p class="img-caption">Controles de seleção</p>
+                        </div>
+
+                        <h3>Passo 23: Para baixar um arquivo individual (TXT), clique no ícone de download na coluna Ações.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/23_Baixar_TXT_Unico.png" class="img-screenshot" alt="Tooltip Baixar TXT Original">
+                            </div>
+                            <p class="img-caption">Download de arquivo único</p>
+                        </div>
+
+                        <h3>Passo 24: O download iniciará imediatamente (notificação no topo).</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/24_Toast_Download_Inicio.png" class="img-screenshot" alt="Notificação Download Iniciado">
+                            </div>
+                            <p class="img-caption">Confirmação de início do download</p>
+                        </div>
+
+                        <h3>Passo 25: O sistema retorna à visualização padrão após o download.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/25_Pos_Download_Lista.png" class="img-screenshot" alt="Tela Pós Download">
+                            </div>
+                            <p class="img-caption">Retorno à listagem</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 3.2 - DOWNLOAD EM LOTE -->
+                <section class="secao" id="secao-3-2">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">3.2</span>
+                        <h2 class="editable-text">Download em Lote (Bulk)</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Utilize esta função para baixar múltiplos arquivos de uma vez.</p>
+                        
+                        <h3>Passo 26: Marque a caixa de seleção "Todas as filiais" no cabeçalho para selecionar todos os itens.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/26_Selecionar_Todos.png" class="img-screenshot" alt="Seleção de Todas as Filiais">
+                            </div>
+                            <p class="img-caption">Seleção em massa de arquivos</p>
+                        </div>
+
+                        <h3>Passo 27: Com múltiplos arquivos selecionados, o menu de ações em lote é ativado.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/27_Menu_Acoes_Lote.png" class="img-screenshot" alt="Menu de Ações em Lote">
+                            </div>
+                            <p class="img-caption">Ferramentas de ação em massa</p>
+                        </div>
+
+                        <h3>Passo 28: Atenção: A exportação para Excel não funciona em lote (funcionalidade em desenvolvimento).</h3>
+                        <div class="aviso">
+                            <span class="material-icons-round">warning</span>
+                            <p><strong>Aviso:</strong> A exportação para Excel em lote está em desenvolvimento e não está disponível no momento.</p>
+                        </div>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/28_Erro_Excel_Lote.png" class="img-screenshot" alt="Aviso Funcionalidade em Desenvolvimento">
+                            </div>
+                            <p class="img-caption">Restrição de exportação Excel em lote</p>
+                        </div>
+
+                        <h3>Passo 29: Para baixar os originais, clique no botão "Baixar txt".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/29_Botao_Baixar_Lote_TXT.png" class="img-screenshot" alt="Botão Baixar TXT Lote">
+                            </div>
+                            <p class="img-caption">Iniciando download em massa</p>
+                        </div>
+
+                        <h3>Passo 30: O download será realizado e finalizado em formato ZIP.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/30_Download_ZIP_Ok.png" class="img-screenshot" alt="Notificação Download ZIP Concluído">
+                            </div>
+                            <p class="img-caption">Conclusão do download compactado</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 4.1 - SELEÇÃO DE REGISTROS -->
+                <section class="secao" id="secao-4-1">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">4.1</span>
+                        <h2 class="editable-text">Seleção de Registros</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Personalize quais blocos de informação serão extraídos para a planilha.</p>
+                        
+                        <h3>Passo 31: Certifique-se de selecionar apenas um arquivo e clique em "Exportar Excel".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/31_Btn_Exportar_Excel.png" class="img-screenshot" alt="Tooltip Exportar Excel Individual">
+                            </div>
+                            <p class="img-caption">Iniciando a exportação individual</p>
+                        </div>
+
+                        <h3>Passo 32: A janela modal de configuração será aberta.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/32_Modal_Exportacao_Aberto.png" class="img-screenshot" alt="Modal Exportar para Excel">
+                            </div>
+                            <p class="img-caption">Interface de seleção de dados</p>
+                        </div>
+
+                        <h3>Passo 33: Utilize "Selecionar Todos" para um relatório completo.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/33_Selecionar_Todos_Regs.png" class="img-screenshot" alt="Todos os Registros Selecionados">
+                            </div>
+                            <p class="img-caption">Seleção global de registros</p>
+                        </div>
+
+                        <h3>Passo 34: Ou navegue pelos blocos para seleção específica (ex: Bloco 0).</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/34_Expandir_Bloco_0.png" class="img-screenshot" alt="Bloco 0 Expandido">
+                            </div>
+                            <p class="img-caption">Visualização detalhada de blocos</p>
+                        </div>
+
+                        <h3>Passo 35: O dropdown de perfis inicia vazio ("Nenhum").</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/35_Dropdown_Perfil_Vazio.png" class="img-screenshot" alt="Dropdown Perfil Vazio">
+                            </div>
+                            <p class="img-caption">Seletor de perfis de exportação</p>
+                        </div>
+
+                        <h3>Passo 36: Selecione os registros desejados manualmente marcando as caixas de seleção.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/36_Selecao_Manual_Regs.png" class="img-screenshot" alt="Seleção Manual de Registros">
+                            </div>
+                            <p class="img-caption">Seleção granular de dados</p>
+                        </div>
+
+                        <h3>Passo 37: O sistema contabiliza os registros selecionados no rodapé da janela.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/37_Contador_Registros.png" class="img-screenshot" alt="Contador de Registros Selecionados">
+                            </div>
+                            <p class="img-caption">Confirmação da quantidade selecionada</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 4.2 - CRIAÇÃO DE PERFIL DE EXPORTAÇÃO -->
+                <section class="secao" id="secao-4-2">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">4.2</span>
+                        <h2 class="editable-text">Criação de Perfil de Exportação</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Salve suas configurações de seleção para uso futuro.</p>
+                        
+                        <h3>Passo 38: Configure a seleção e clique no botão "+" para salvar.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/38_Btn_Add_Perfil.png" class="img-screenshot" alt="Botão Adicionar Perfil">
+                            </div>
+                            <p class="img-caption">Iniciando salvamento de perfil</p>
+                        </div>
+
+                        <h3>Passo 39: O modal de cadastro de perfil será sobreposto.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/39_Tooltip_Salvar_Perfil.png" class="img-screenshot" alt="Tooltip Salvar Seleção">
+                            </div>
+                            <p class="img-caption">Opção de salvar seleção</p>
+                        </div>
+
+                        <h3>Passo 40: Visualize a janela de salvamento de perfil.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/40_Modal_Salvar_Perfil.png" class="img-screenshot" alt="Modal Salvar Perfil de Exportação">
+                            </div>
+                            <p class="img-caption">Formulário de novo perfil</p>
+                        </div>
+
+                        <h3>Passo 41: Digite um nome descritivo para o perfil (ex: "Demonstração 1").</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/41_Digitando_Nome_Perfil.png" class="img-screenshot" alt="Nomeando o Perfil">
+                            </div>
+                            <p class="img-caption">Definição do nome do perfil</p>
+                        </div>
+
+                        <h3>Passo 42: Marque a opção "Definir como perfil padrão" se desejar.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/42_Check_Perfil_Padrao.png" class="img-screenshot" alt="Checkbox Perfil Padrão">
+                            </div>
+                            <p class="img-caption">Definindo como padrão</p>
+                        </div>
+
+                        <h3>Passo 43: Clique em "Salvar Perfil".</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/43_Btn_Salvar_Confirm.png" class="img-screenshot" alt="Botão Salvar Perfil">
+                            </div>
+                            <p class="img-caption">Confirmando a criação</p>
+                        </div>
+
+                        <h3>Passo 44: Uma notificação confirmará o sucesso da operação.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/44_Toast_Perfil_Criado.png" class="img-screenshot" alt="Notificação Perfil Criado">
+                            </div>
+                            <p class="img-caption">Confirmação de sucesso</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 4.3 - UTILIZAÇÃO E TROCA DE PERFIS -->
+                <section class="secao" id="secao-4-3">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">4.3</span>
+                        <h2 class="editable-text">Utilização e Troca de Perfis</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <p>Alterne entre perfis salvos para agilizar a exportação.</p>
+                        
+                        <h3>Passo 45: O perfil salvo estará disponível no menu suspenso.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/45_Perfil_No_Dropdown.png" class="img-screenshot" alt="Perfil Salvo no Dropdown">
+                            </div>
+                            <p class="img-caption">Seleção do perfil criado</p>
+                        </div>
+
+                        <h3>Passo 46: Ao selecionar o perfil, os blocos são marcados automaticamente.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/46_Perfil_Aplicado.png" class="img-screenshot" alt="Perfil Carregado Automaticamente">
+                            </div>
+                            <p class="img-caption">Aplicação do perfil selecionado</p>
+                        </div>
+
+                        <h3>Passo 47: Verifique a contagem de registros atualizada.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/47_Contagem_Final_Perfil.png" class="img-screenshot" alt="Contagem de Registros Perfil 1">
+                            </div>
+                            <p class="img-caption">Validação da seleção</p>
+                        </div>
+
+                        <h3>Passo 48: Clique em "Gerar Relatório" para iniciar.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/48_Btn_Gerar_Relatorio.png" class="img-screenshot" alt="Botão Gerar Relatório">
+                            </div>
+                            <p class="img-caption">Execução da exportação</p>
+                        </div>
+
+                        <h3>Passo 49: O sistema processará o arquivo (observe o status "Processando...").</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/49_Status_Processando.png" class="img-screenshot" alt="Status Exportação em Andamento">
+                            </div>
+                            <p class="img-caption">Aguarde o processamento</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 5.1 - CRIAÇÃO DE VARIAÇÃO DE PERFIL -->
+                <section class="secao" id="secao-5-1">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">5.1</span>
+                        <h2 class="editable-text">Criação de Variação de Perfil</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <h3>Passo 50: Para criar um novo perfil, reinicie o processo de seleção na modal.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/50_Inicio_Perfil_2.png" class="img-screenshot" alt="Iniciando Segundo Perfil">
+                            </div>
+                            <p class="img-caption">Nova configuração de seleção</p>
+                        </div>
+
+                        <h3>Passo 51: Configure e nomeie o novo perfil (ex: "Demonstração 2").</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/51_Nomear_Perfil_2.png" class="img-screenshot" alt="Nomeando Segundo Perfil">
+                            </div>
+                            <p class="img-caption">Criação de variação</p>
+                        </div>
+
+                        <h3>Passo 52: O novo perfil aparecerá na lista de seleção.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/52_Selecionar_Perfil_2.png" class="img-screenshot" alt="Selecionando Segundo Perfil">
+                            </div>
+                            <p class="img-caption">Alternância entre perfis</p>
+                        </div>
+
+                        <h3>Passo 53: A seleção de registros será atualizada conforme o novo perfil carregado.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/53_Load_Perfil_2.png" class="img-screenshot" alt="Carregamento Segundo Perfil">
+                            </div>
+                            <p class="img-caption">Aplicação da nova configuração</p>
+                        </div>
+
+                        <h3>Passo 54: Verifique a nova contagem de registros no rodapé.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/54_Contagem_Perfil_2.png" class="img-screenshot" alt="Contagem Registros Perfil 2">
+                            </div>
+                            <p class="img-caption">Validação da seleção secundária</p>
+                        </div>
+
+                        <h3>Passo 55: Gere o relatório com a nova configuração clicando no botão verde.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/55_Gerar_Relatorio_2.png" class="img-screenshot" alt="Gerando Relatório Perfil 2">
+                            </div>
+                            <p class="img-caption">Execução da segunda exportação</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SEÇÃO 5.2 - CONFERÊNCIA E CONCLUSÃO -->
+                <section class="secao" id="secao-5-2">
+                    <div class="secao-header">
+                        <span class="secao-numero editable-text">5.2</span>
+                        <h2 class="editable-text">Conferência e Conclusão</h2>
+                    </div>
+                    <div class="secao-conteudo editable-area">
+                        <h3>Passo 56: Você pode repetir o processo para outros arquivos passando o mouse na lista.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/56_Hover_Outro_Arquivo.png" class="img-screenshot" alt="Retorno à Lista para Nova Ação">
+                            </div>
+                            <p class="img-caption">Seleção de novo arquivo</p>
+                        </div>
+
+                        <h3>Passo 57: A janela de exportação mantém o histórico recente ao ser reaberta.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/57_Reabrir_Modal.png" class="img-screenshot" alt="Reabertura Modal Exportação">
+                            </div>
+                            <p class="img-caption">Acesso rápido à configuração</p>
+                        </div>
+
+                        <h3>Passo 58: Confirme se o perfil desejado está ativo.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/58_Verificar_Perfil_Ativo.png" class="img-screenshot" alt="Confirmação de Perfil">
+                            </div>
+                            <p class="img-caption">Verificação final antes de gerar</p>
+                        </div>
+
+                        <h3>Passo 59: Acompanhe o status do processamento novamente.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/59_Processando_Novamente.png" class="img-screenshot" alt="Processamento Final">
+                            </div>
+                            <p class="img-caption">Geração em andamento</p>
+                        </div>
+
+                        <h3>Passo 60: A notificação de início de download será exibida no topo.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/60_Toast_Download_Start.png" class="img-screenshot" alt="Notificação Download Iniciado">
+                            </div>
+                            <p class="img-caption">Confirmação de início</p>
+                        </div>
+
+                        <h3>Passo 61: O download é concluído com sucesso e o arquivo é salvo.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/61_Toast_Export_Sucesso.png" class="img-screenshot" alt="Notificação Exportação Concluída">
+                            </div>
+                            <p class="img-caption">Sucesso na operação</p>
+                        </div>
+
+                        <h3>Passo 62: Retorne à tela inicial para novas auditorias.</h3>
+                        <div class="img-container">
+                            <div class="img-wrapper">
+                                <img src="assets/62_Tela_Final_Limpa.png" class="img-screenshot" alt="Tela Inicial Limpa">
+                            </div>
+                            <p class="img-caption">Processo finalizado</p>
+                        </div>
+
+                        <div class="dica">
+                            <span class="material-icons-round">lightbulb</span>
+                            <p><strong>Dica:</strong> Salve perfis de exportação para agilizar auditorias futuras com configurações similares.</p>
+                        </div>
+                    </div>
+                </section>
+
+            </div>
+        </main>
+    </div>
+
+    <script>
+        // 1. LÓGICA DE NAVEGAÇÃO (ORIGINAL)
+        function toggleSidebar() { document.getElementById('sidebar').classList.toggle('collapsed'); }
+        function toggleNavGroup(header) { header.parentElement.classList.toggle('collapsed'); }
+
+        const sections = document.querySelectorAll('.secao');
+        const navLinks = document.querySelectorAll('.sidebar-nav a');
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    navLinks.forEach(link => {
+                        link.classList.remove('active');
+                        if (link.getAttribute('href').substring(1) === entry.target.id) {
+                            link.classList.add('active');
+                        }
+                    });
+                }
+            });
+        }, { threshold: 0.3 });
+        sections.forEach(section => observer.observe(section));
+
+        // 2. LÓGICA DE EDIÇÃO (NOVA)
+        let isEditing = false;
+        
+        function toggleEditMode() {
+            isEditing = !isEditing;
+            const body = document.body;
+            const btnIcon = document.getElementById('icon-edit');
+            
+            // Alterna classe para visual
+            if(isEditing) {
+                body.classList.add('editing-mode');
+                btnIcon.textContent = 'check'; // Muda ícone para Check
+                
+                // Torna elementos editáveis
+                document.querySelectorAll('.editable-text, .editable-area').forEach(el => {
+                    el.contentEditable = "true";
+                });
+            } else {
+                body.classList.remove('editing-mode');
+                btnIcon.textContent = 'edit'; // Volta ícone para Lápis
+                
+                // Remove edição
+                document.querySelectorAll('.editable-text, .editable-area').forEach(el => {
+                    el.contentEditable = "false";
+                });
+            }
+        }
+
+        // 3. LÓGICA DE DOWNLOAD (NOVA)
+        function downloadHtml() {
+            // Clona o documento atual
+            const htmlContent = document.documentElement.outerHTML;
+            
+            // Cria um blob
+            const blob = new Blob([htmlContent], {type: 'text/html'});
+            const url = URL.createObjectURL(blob);
+            
+            // Cria link falso e clica
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'ConsultaEFDICMS.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+
+        // 4. LÓGICA DE IMPRESSÃO (NOVA)
+        function printManual() {
+            // Esconde sidebar e toolbar para impressão limpa
+            window.print();
+        }
+    </script>
+
+
+</body></html>
